@@ -43,6 +43,8 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <csignal>
+#include <filesystem>
 #include <functional>
 #include <iostream>
 #include <memory>
@@ -68,6 +70,7 @@
 #include <platform_tools_version.h>
 #include <sparse/sparse.h>
 #include <ziparchive/zip_archive.h>
+#include <ziparchive/zip_writer.h>
 
 #include "bootimg_utils.h"
 #include "constants.h"
@@ -582,8 +585,8 @@ static int show_help() {
             "                            Check whether unlocking is allowed (1) or not(0).\n"
             "\n"
             "advanced:\n"
-            " optimize-factory-image FACTORY_ZIP OUTPUT_ZIP_OUTER_DIR_NAME [OUTPUT_ZIP]\n"
-            "                            OUTPUT_ZIP defaults to OUTPUT_ZIP_OUTER_DIR_NAME.zip\n"
+            " optimize-factory-image FACTORY_ZIP OUTPUT_DIR\n"
+            "                            Write the optimized installer to a new directory.\n"
             " erase PARTITION            Erase a flash partition.\n"
             " format[:FS_TYPE[:SIZE]] PARTITION\n"
             "                            Format a flash partition.\n"
@@ -2587,16 +2590,10 @@ int FastBootTool::Main(int argc, char* argv[]) {
             if (!factory_path.ends_with(".zip")) {
                 die("factory path doesn't end with .zip: %s", factory_path.c_str());
             }
-            std::string output_zip_outer_dir_name = next_arg(&args);
-            if (output_zip_outer_dir_name.find('/') != std::string::npos) {
-                die("invalid outer dir name");
-            }
-            fc->SetOutputZipOuterDirName(output_zip_outer_dir_name);
-            std::string output_zip_path = args.empty() ?
-                                          output_zip_outer_dir_name + ".zip" :
-                                          next_arg(&args);
-
-            fc->Run(fp.get(), factory_path, output_zip_path);
+            std::filesystem::path output_dir(next_arg(&args));
+            if (!args.empty() || output_dir.empty()) syntax_error("expected FACTORY_ZIP OUTPUT_DIR");
+            if (!output_dir.has_filename()) output_dir = output_dir.parent_path();
+            fc->Run(fp.get(), factory_path, output_dir.string());
             fprintf(stderr, "Finished. Total time: %.3fs\n", (now() - start));
             return 0;
         }
@@ -2979,7 +2976,15 @@ static void extract_or_die(ZipArchiveHandle zip, ZipEntry64 &entry, std::string&
     }
 }
 
-void FlashCapturer::Run(FlashingPlan* flashing_plan, std::string& factory_path, std::string& out_path) {
+// Defer cancellation to a safe point where normal exit can remove the staging directory.
+static volatile std::sig_atomic_t capture_cancelled;
+
+static void check_capture_cancelled() {
+    if (capture_cancelled) die("factory optimization cancelled");
+}
+
+void FlashCapturer::Run(FlashingPlan* flashing_plan, const std::string& factory_path,
+                        const std::string& output_dir) {
     flashing_plan->wants_wipe = true; // needed for capture of wipe commands
 
     ZipArchiveHandle factory_zip;
@@ -2987,13 +2992,27 @@ void FlashCapturer::Run(FlashingPlan* flashing_plan, std::string& factory_path, 
         die("unable to open factory zip: %s", ErrorCodeString(ret));
     }
 
-    std::string tmp_out_path = out_path + ".tmp";
-    output_zip_writer_file_ = fopen(tmp_out_path.c_str(), "wb");
-    if (output_zip_writer_file_ == nullptr) {
-        die("unable to create out file %s: %s", out_path.c_str(), strerror(errno));
+    std::error_code error;
+    if (std::filesystem::exists(output_dir, error)) {
+        die("cannot create %s: directory already exists", output_dir.c_str());
     }
-
-    output_zip_writer_ = new ZipWriter(output_zip_writer_file_);
+    // Keep the final path available for retry if optimization is interrupted.
+    auto cancel = [](int) { capture_cancelled = 1; };
+    std::signal(SIGINT, cancel);
+    std::signal(SIGTERM, cancel);
+    output_dir_ = output_dir + ".tmp-" + std::to_string(getpid());
+    if (!std::filesystem::create_directory(output_dir_, error)) {
+        die("cannot create %s: %s", output_dir_.c_str(),
+            error ? error.message().c_str() : "directory already exists");
+    }
+    // die() calls exit(), so automatic destructors would not run on failure.
+    std::atexit([] {
+        const auto& staging = g_flash_capturer->output_dir_;
+        if (!staging.empty()) {
+            std::error_code ignored;
+            std::filesystem::remove_all(staging, ignored);
+        }
+    });
 
     void* zip_iter_cookie;
 
@@ -3133,29 +3152,11 @@ void FlashCapturer::Run(FlashingPlan* flashing_plan, std::string& factory_path, 
     verbose("FlashCapturer: flash-all.bat:\n-------------------------\n"
               "%s-------------------------\n", bat_script_.c_str());
 
-    if (int32_t ret = output_zip_writer_->Finish()) {
-        die("output_zip_writer->Finish, %s", ErrorCodeString(ret));
-    }
-
-    delete output_zip_writer_;
-    output_zip_writer_ = nullptr;
-#ifndef _WIN32
-    // fflush() is called by output_zip_writer_->Finish() above
-    if (fsync(fileno(output_zip_writer_file_))) {
-        die("fsync(output_zip_writer_file) failed: %s", strerror(errno));
-    }
-#endif
-    if (fclose(output_zip_writer_file_)) {
-        die("fclose(output_zip_writer_file) failed: %s", strerror(errno));
-    }
-    output_zip_writer_file_ = nullptr;
-
-    // atomically update the output file
-    if (rename(tmp_out_path.c_str(), out_path.c_str())) {
-        die("rename(tmp_out_path, out_path) failed: %s", strerror(errno));
-    }
-
-    std::cerr << "path of optimized factory image: " << out_path << '\n';
+    check_capture_cancelled();
+    std::filesystem::rename(output_dir_, output_dir, error);
+    if (error) die("cannot publish %s: %s", output_dir.c_str(), error.message().c_str());
+    output_dir_.clear();
+    std::cerr << "Optimized factory image directory: " << output_dir << '\n';
 }
 
 void FlashCapturer::SetPendingPartitionName(const std::string& part_name) {
@@ -3175,104 +3176,74 @@ void FlashCapturer::SetPendingPartitionName(const std::string& part_name) {
     AddShBatCommand("fastboot " + cmd);
 }
 
-void FlashCapturer::AddPartition(const void* data, size_t len, size_t flags) {
+void FlashCapturer::AddPartition(const void* data, size_t len) {
     if (pending_file_name_ == nullptr) {
         die("AddPartition: no pending partition name");
     }
 
-    AddFile(*pending_file_name_, data, len, flags);
+    AddFile(*pending_file_name_, data, len);
 
     delete pending_file_name_;
     pending_file_name_ = nullptr;
 }
 
-static std::string size_to_string(size_t v) {
-    if (v >= (10 * (1 << 20))) {
-        return std::to_string(v >> 20).append(" MiB");
+unique_fd FlashCapturer::OpenOutputFile(const std::string& name) {
+    check_capture_cancelled();
+    // Both factory archive entries and partition names must be single path components.
+    if (name.empty() || name == "." || name == ".." ||
+        name.find_first_of("/\\:") != std::string::npos || name.find('\0') != std::string::npos) {
+        die("invalid installer file name: %s", name.c_str());
     }
-    if (v >= (10 * (1 << 10))) {
-        return std::to_string(v >> 10).append(" KiB");
-    }
-    return std::to_string(v).append(" B");
+    std::string path = output_dir_ + "/" + name;
+    constexpr int flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_BINARY;
+    unique_fd fd(TEMP_FAILURE_RETRY(open(path.c_str(), flags, name == "flash-all.sh" ? 0755 : 0644)));
+    if (fd < 0) die("cannot create %s: %s", path.c_str(), strerror(errno));
+    return fd;
 }
 
-void FlashCapturer::AddFile(const std::string& name, const void* data, size_t len, size_t flags) {
-    StartOutputZipEntry(name, flags);
-    if (int ret = output_zip_writer_->WriteBytes(data, len)) {
-        die("AddFile: WriteBytes: %s", ErrorCodeString(ret));
+void FlashCapturer::AddFile(const std::string& name, const void* data, size_t len) {
+    auto fd = OpenOutputFile(name);
+    if (!android::base::WriteFully(fd, data, len) || close(fd.release())) {
+        die("cannot write %s: %s", name.c_str(), strerror(errno));
     }
-    FinishOutputZipEntry();
-    ZipWriter::FileEntry entry;
-    if (int ret = output_zip_writer_->GetLastEntry(&entry)) {
-        die("AddSparseFileInner: GetLastEntry: %s", ErrorCodeString(ret));
-    }
-    std::cerr << "FlashCapturer: added " << name << ", "
-              << size_to_string(entry.uncompressed_size)
-              << " (" << size_to_string(entry.compressed_size) << ")\n";
 }
 
-void FlashCapturer::AddSparseFileInner(struct sparse_file *s, const std::string &name, size_t flags) {
-    StartOutputZipEntry(name, flags);
-    auto cb = [](void* priv, const void* buf, size_t len) -> int {
-        auto w = static_cast<ZipWriter*>(priv);
-        if (int ret = w->WriteBytes(buf, len)) {
-            die("AddSparseFileInner: WriteBytes: %s", ErrorCodeString(ret));
+void FlashCapturer::AddSparseFileInner(struct sparse_file* s, const std::string& name) {
+    auto fd = OpenOutputFile(name);
+    // Keep the same chunk boundaries used for fastboot transfers.
+    auto cb = [](void* priv, const void* buf, size_t len) {
+        check_capture_cancelled();
+        if (!android::base::WriteFully(*static_cast<unique_fd*>(priv), buf, len)) {
+            die("cannot write sparse data: %s", strerror(errno));
         }
         return 0;
     };
-    if (int ret = sparse_file_callback(s, true, false, cb, output_zip_writer_)) {
-        die("AddSparseFileInner: sparse_file_callback: %s", strerror(-ret));
+    if (int ret = sparse_file_callback(s, true, false, cb, &fd)) {
+        die("cannot write %s: %s", name.c_str(), strerror(-ret));
     }
-    FinishOutputZipEntry();
-    ZipWriter::FileEntry entry;
-    if (int ret = output_zip_writer_->GetLastEntry(&entry)) {
-        die("AddSparseFileInner: GetLastEntry: %s", ErrorCodeString(ret));
-    }
-    std::cerr << "FlashCapturer: added sparse " << name << ", "
-              << size_to_string(entry.uncompressed_size)
-              << " (" << size_to_string(entry.compressed_size) << ")\n";
+    if (close(fd.release())) die("cannot close %s: %s", name.c_str(), strerror(errno));
 }
 
-void FlashCapturer::AddSparsePartition(struct sparse_file *s, size_t flags) {
+void FlashCapturer::AddSparsePartition(struct sparse_file* s) {
     if (pending_file_name_ == nullptr) {
         die("AddSparseFile: no pending partition name");
     }
-    AddSparseFileInner(s, *pending_file_name_, flags);
+    AddSparseFileInner(s, *pending_file_name_);
     delete pending_file_name_;
     pending_file_name_ = nullptr;
 }
 
-void FlashCapturer::AddSplitSparsePartition(const std::string& name, std::vector<SparsePtr>& files, size_t flags) {
+void FlashCapturer::AddSplitSparsePartition(const std::string& name, std::vector<SparsePtr>& files) {
     std::cerr << "FlashCapturer: AddSplitSparsePartition " << name << ", "
               << files.size() << " splits" << '\n';
     for (size_t i = 0; i < files.size(); i++) {
         std::string file_name = (name + "_").append(std::to_string(i + 1)).append(".img");
-        AddSparseFileInner(files[i].get(), file_name, flags);
+        AddSparseFileInner(files[i].get(), file_name);
         std::string cmd = ("flash " + name).append(" ").append(file_name);
         AddCommand(cmd);
         AddShBatLine(("echo Flashing " + name).append(", ")
             .append(std::to_string(i + 1)).append("/").append(std::to_string(files.size())));
         AddShBatCommand("fastboot " + cmd);
-    }
-}
-
-void FlashCapturer::SetOutputZipOuterDirName(const std::string& name) {
-    if (!output_zip_outer_dir_name_.empty()) {
-        die("output_zip_outer_dir_name is already set");
-    }
-    output_zip_outer_dir_name_ = name;
-}
-
-void FlashCapturer::StartOutputZipEntry(const std::string& name, size_t flags) {
-    std::string path = output_zip_outer_dir_name_ + "/" + name;
-    if (int ret = output_zip_writer_->StartEntry(path, flags)) {
-        die("StartOutputZipEntry(%s): %s", path.c_str(), ErrorCodeString(ret));
-    }
-}
-
-void FlashCapturer::FinishOutputZipEntry() {
-    if (int ret = output_zip_writer_->FinishEntry()) {
-        die("FinishOutputZipEntry: %s", ErrorCodeString(ret));
     }
 }
 
