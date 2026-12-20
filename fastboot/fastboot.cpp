@@ -2870,6 +2870,7 @@ static void parse_flash_all_sh(FlashCapturer& fc, FlashingPlan* flashing_plan, s
 
     int bootloader_flash_counter = 0;
     bool added_set_active_a = false;
+    bool added_current_slot_check = false;
 
     for (std::string& line : lines) {
         if (!line.starts_with("fastboot ")) {
@@ -2877,8 +2878,8 @@ static void parse_flash_all_sh(FlashCapturer& fc, FlashingPlan* flashing_plan, s
         }
 
         if (line.find(" update image-") != std::string::npos) {
-            // "fastboot update" is handled separately
-            break;
+            FlashAllTool(flashing_plan).Flash();
+            continue;
         }
 
         std::vector<std::string> tokens = android::base::Tokenize(line, " ");
@@ -2905,14 +2906,20 @@ static void parse_flash_all_sh(FlashCapturer& fc, FlashingPlan* flashing_plan, s
             std::string& file = tokens.at(file_idx);
 
             if (partition == "bootloader") {
-                if (!other_slot) {
-                    die("unexpected bootloader flash command");
-                }
                 ++bootloader_flash_counter;
             }
 
             fc.AddCommand(("flash " + partition).append(" ").append(file)
                                   .append(other_slot ? " other-slot" : ""));
+            fc.AddShBatCommand(line);
+        } else if (tokens[1] == "--set-active=a") {
+            token_count = 2;
+            added_set_active_a = true;
+            fc.AddCommand("run-cmd set_active:a");
+            fc.AddShBatCommand(line);
+        } else if (tokens[1] == "--set-active=b") {
+            token_count = 2;
+            fc.AddCommand("run-cmd set_active:b");
             fc.AddShBatCommand(line);
         } else if (tokens[1] == "--set-active=other") {
             token_count = 2;
@@ -2924,18 +2931,16 @@ static void parse_flash_all_sh(FlashCapturer& fc, FlashingPlan* flashing_plan, s
             fc.AddShBatCommand(line);
             fc.AddShLine("sleep 5");
             fc.AddBatLine("ping -n 5 127.0.0.1 >nul");
-            if (bootloader_flash_counter == 2 && !added_set_active_a) {
-                fc.AddComment("size of partition splits depends on this value");
-                std::stringstream max_dl_size_hex;
-                max_dl_size_hex << "0x" << std::hex << flashing_plan->sparse_limit;
-                fc.AddCheckVarCommand("max-download-size", max_dl_size_hex.str());
-
-                fc.AddComment("layout of the super partition depends on the current slot, which is hardcoded to slot A");
-                fc.AddCommand("run-cmd set_active:a");
-                fc.AddShBatCommand("fastboot --set-active=a");
-                added_set_active_a = true;
+            if (bootloader_flash_counter == 2 && !added_current_slot_check) {
+                if (!added_set_active_a) {
+                    fc.AddComment("layout of the super partition depends on the current slot, which is hardcoded to slot A");
+                    fc.AddCommand("run-cmd set_active:a");
+                    fc.AddShBatCommand("fastboot --set-active=a");
+                    added_set_active_a = true;
+                }
 
                 fc.AddCheckVarCommand("current-slot", "a");
+                added_current_slot_check = true;
             }
         } else if (tokens[1] == "erase") {
             token_count = 3;
@@ -2965,10 +2970,6 @@ static void parse_flash_all_sh(FlashCapturer& fc, FlashingPlan* flashing_plan, s
         if (tokens.size() != token_count) {
             die("unexpected number of tokens: %s", line.c_str());
         }
-    }
-
-    if (bootloader_flash_counter != 2) {
-        die("unexpected number of flash bootloader commands: %i", bootloader_flash_counter);
     }
 }
 
@@ -3110,13 +3111,9 @@ void FlashCapturer::Run(FlashingPlan* flashing_plan, std::string& factory_path, 
     AddCheckVarCommand("product", product_name);
     AddCheckVarCommand("slot-count", "2"); // assumed in many places
 
+    flashing_plan->source.reset(new ZipImageSource(update_zip));
     parse_flash_all_sh(*this, flashing_plan, flash_all_sh);
     verbose("flash-all.sh converted to:\n%s", script_.c_str());
-
-    flashing_plan->source.reset(new ZipImageSource(update_zip));
-    FlashAllTool tool(flashing_plan);
-    // FlashAll output is collected to the output zip
-    tool.Flash();
 
     AddFile("script.txt", script_.data(), script_.length());
 
