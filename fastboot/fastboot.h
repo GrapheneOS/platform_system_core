@@ -42,7 +42,6 @@
 #include "socket.h"
 #include "util.h"
 #include "ziparchive/zip_archive.h"
-#include "ziparchive/zip_writer.h"
 
 class FastBootTool {
   public:
@@ -206,17 +205,13 @@ void fb_perform_format(const std::string& partition, int skip_if_not_supported,
 class FlashCapturer {
   public:
     FlashCapturer() = default;
-    void Run(FlashingPlan* flashing_plan, std::string& factory_path, std::string& out_path);
+    void Run(FlashingPlan* flashing_plan, const std::string& factory_path, const std::string& output_dir);
 
     void SetPendingPartitionName(const std::string& part_name);
-    void AddPartition(const void* data, size_t len, size_t flags = ZipWriter::kCompress);
-    void AddSparsePartition(struct sparse_file *s, size_t flags = ZipWriter::kCompress);
-    void AddSplitSparsePartition(const std::string& name, std::vector<SparsePtr>& files, size_t flags = ZipWriter::kCompress);
-    void AddFile(const std::string& name, const void* data, size_t len, size_t flags = ZipWriter::kCompress);
-
-    void SetOutputZipOuterDirName(const std::string& name);
-    void StartOutputZipEntry(const std::string& name, size_t flags = ZipWriter::kCompress);
-    void FinishOutputZipEntry();
+    void AddPartition(const void* data, size_t len);
+    void AddSparsePartition(struct sparse_file *s);
+    void AddSplitSparsePartition(const std::string& name, std::vector<SparsePtr>& files);
+    void AddFile(const std::string& name, const void* data, size_t len);
 
     void AddCommand(const std::string& cmd);
     void AddComment(const std::string& comment);
@@ -272,16 +267,15 @@ class FlashCapturer {
     };
 
   private:
-    void AddSparseFileInner(struct sparse_file *s, const std::string &name, size_t flags);
+    unique_fd OpenOutputFile(const std::string& name);
+    void AddSparseFileInner(struct sparse_file* s, const std::string& name);
 
     std::string* pending_file_name_{};
     std::string script_;
     std::string sh_script_;
     std::string bat_script_;
 
-    FILE* output_zip_writer_file_{};
-    ZipWriter* output_zip_writer_{};
-    std::string output_zip_outer_dir_name_;
+    std::string output_dir_;
 };
 
 FlashCapturer* flash_capturer();
