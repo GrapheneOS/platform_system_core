@@ -1307,6 +1307,30 @@ static void flash_buf(const FlashingPlan* fp, const std::string& partition,
         PLOG(FATAL) << "Failed to reset seek position before flashing";
     }
 
+    if (auto fc = flash_capturer(); fc && partition == "super") {
+        // Preserve the supplied layout and use the configured download limit even
+        // when a single sparse file spans multiple FastBootDriver mappings.
+        if (buf->image_size <= 0 || buf->image_size % 4096 != 0 ||
+            fp->sparse_limit > UINT32_MAX) {
+            die("invalid super.img size or download limit");
+        }
+        // Resparse even at the limit: the encoded stream includes chunk headers.
+        SparsePtr image(sparse_file_import_auto(buf->fd.get(), false, true), sparse_file_destroy);
+        std::vector<SparsePtr> files;
+        if (!image || !split_file(image.get(), fp->sparse_limit, &files)) {
+            die("could not split super.img");
+        }
+        for (const auto& file : files) {
+            // A header and a single DONT_CARE chunk contain no partition data.
+            constexpr int64_t empty_sparse_size = 28 + 12;
+            int64_t size = sparse_file_len(file.get(), true, false);
+            if (size <= empty_sparse_size || static_cast<uint64_t>(size) > fp->sparse_limit) {
+                die("invalid super.img split size: %" PRId64, size);
+            }
+        }
+        fc->AddSplitSparsePartition(partition, files);
+        return;
+    }
     if (int64_t limit = get_sparse_limit(buf->sz, fp); limit > 0) {
         std::vector<SparsePtr> files;
         if (!split_file(buf->fd.get(), limit, &files)) {
