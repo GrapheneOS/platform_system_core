@@ -33,9 +33,28 @@ cc_defaults {
     bootstrap: true,
 }
 
+// For the modules that are loaded after first stage init. See the same flag of init.
+cc_defaults {
+    name: "modprobe_external_ports_defaults",
+    cflags: [
+        "-DDISABLE_EXTERNAL_PORTS_ON_NORMAL_BOOT=1",
+    ],
+    product_variables: {
+        debuggable: {
+            cflags: [
+                "-UDISABLE_EXTERNAL_PORTS_ON_NORMAL_BOOT",
+                "-DDISABLE_EXTERNAL_PORTS_ON_NORMAL_BOOT=0",
+            ],
+        },
+    },
+}
+
 cc_binary {
     name: "modprobe",
-    defaults: ["modprobe_binary_defaults"],
+    defaults: [
+        "modprobe_binary_defaults",
+        "modprobe_external_ports_defaults",
+    ],
 }
 
 cc_binary {
@@ -50,7 +69,10 @@ cc_binary {
 // Exclude static liblog and include as shared library.
 cc_binary {
     name: "modprobe_vendor",
-    defaults: ["modprobe_binary_defaults"],
+    defaults: [
+        "modprobe_binary_defaults",
+        "modprobe_external_ports_defaults",
+    ],
     vendor: true,
     exclude_static_libs: [
         "liblog",
