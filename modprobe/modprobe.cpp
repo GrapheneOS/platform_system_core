@@ -24,6 +24,7 @@
 #include <android-base/file.h>
 #include <android-base/logging.h>
 #include <android-base/macros.h>
+#include <android-base/properties.h>
 #include <android-base/stringprintf.h>
 #include <android-base/strings.h>
 #include <modprobe/modprobe.h>
@@ -143,6 +144,26 @@ static int KernelVersionNameFilter(const dirent* de) {
         }
     }
     return 0;
+}
+
+#ifndef DISABLE_EXTERNAL_PORTS_ON_NORMAL_BOOT
+#define DISABLE_EXTERNAL_PORTS_ON_NORMAL_BOOT 0
+#endif
+
+// Same policy as for the modules that first stage init loads: during normal boot, modules of the
+// external ports get the options that leave the ports disabled until the OS enables them.
+static ExternalPortState GetExternalPortState() {
+    if (!DISABLE_EXTERNAL_PORTS_ON_NORMAL_BOOT) {
+        return ExternalPortState::ENABLED;
+    }
+    // The charger and recovery don't enable the ports later.
+    if (android::base::GetProperty("ro.bootmode", "") == "charger") {
+        return ExternalPortState::ENABLED;
+    }
+    if (access("/system/bin/recovery", F_OK) == 0) {
+        return ExternalPortState::ENABLED;
+    }
+    return ExternalPortState::DISABLED;
 }
 
 }  // anonymous namespace
@@ -298,7 +319,8 @@ int main(int argc, char** argv) {
         return EXIT_FAILURE;
     }
 
-    Modprobe m(mod_dirs, modules_load_file.empty() ? "modules.load" : modules_load_file, blocklist);
+    Modprobe m(mod_dirs, modules_load_file.empty() ? "modules.load" : modules_load_file, blocklist,
+               GetExternalPortState());
     if (mode == AddModulesMode && !modules_load_file.empty()) {
         if (!m.LoadListedModules(false)) {
             PLOG(ERROR) << "Failed to load all the modules from " << modules_load_file;
