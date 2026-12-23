@@ -637,8 +637,16 @@ static int debuggerd_dispatch_pseudothread(void* arg) {
                              get_dump_type(thread_info));
     async_safe_format_buffer(ppid_str, sizeof(ppid_str), "%d", crash_dump_ppid);
 
+    const char* envp[2] = {};
+#if defined(__aarch64__)
+    // crash_dump inherits the 39-bit address space mode, which is too small for hardened_malloc
+    if (mmap(nullptr, 1UL << 40, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) == MAP_FAILED) {
+      envp[0] = "DISABLE_HARDENED_MALLOC=1";
+    }
+#endif
+
     execle(CRASH_DUMP_PATH, CRASH_DUMP_NAME, main_tid, pseudothread_tid, debuggerd_dump_type,
-           ppid_str, nullptr, nullptr);
+           ppid_str, nullptr, envp);
     async_safe_format_log(ANDROID_LOG_FATAL, "libc", "%s: failed to exec crash_dump helper: %s",
                           get_unwind_type(thread_info), strerror(errno));
     return 1;
